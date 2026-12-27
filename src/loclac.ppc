@@ -1,0 +1,956 @@
+# Loc Lac solo v9. Shared big-endian PowerPC source.
+# hook NAME replaces the entry within the selected profile limit.
+# if_jp and if_west select Japan and US/PAL respectively before sizing.
+# $fields are resolved before sizing. addr emits lis and ori.
+# Unqualified addresses in historical comments refer to RMHE08.
+# Unmodified retail functions called by the patch
+extern initWorkRecord
+extern allocateDialogRecord
+extern prim_init_all
+extern gpframe_tex_load
+extern menu_tex_load
+extern itemicon_tex_load
+extern lobby_bgm_load
+extern file_loading_ck
+extern PlayStream
+extern my_player_no_set
+extern clear_other_cards
+extern stage_map_set
+extern updateLobbyEventFlags
+extern syncItemListClock
+extern frame_counter
+extern loading_disp_set
+extern loading_caption_set
+extern pl_net_slot_ready_ck
+extern get_userdata
+extern get_move_work_adrs
+extern buildNetUserProfile
+extern copyPeerList
+extern onSessionJoined
+extern lb_entry_flags_clear
+if_west
+extern lb_seen_bit_set
+extern lb_handled_set
+endif
+extern memcpy
+extern memset
+extern strncpy
+
+extern system_w
+extern lobby_w
+extern lobby_state_block
+extern lobby_hunter_cards
+extern net_ctrl_work
+extern net_ctrl_slot
+extern net_profile_table
+extern sys_loading
+# 16 data bytes in the unused tail of the replaced lobby_net_update.
+extern caption
+
+# Keep the normal Village task at 8021F3A8. The game has already made its
+# mode choice when it installs game_mode_flow_task at 803A13B4 for City.
+# Keep the original module loader. Suppress library startup and retain the
+# dialog text allocator that both branches of lobby_flow_init require.
+hook initNetworkPatControl
+    stwu 1,-16(1)
+    mflr 0
+    stw 0,20(1)
+    bl prepare_city
+    lwz 0,20(1)
+    mtlr 0
+    addi 1,1,16
+    b allocateDialogRecord
+
+prepare_city:
+    stwu 1,-32(1)
+    mflr 0
+    stw 0,36(1)
+    bl initWorkRecord
+    lis 10,system_w@ha
+    li 4,0
+    stb 4,system_w+$overlay@l(10)
+    sth 4,system_w+$network_flags@l(10)
+    bl reset_solo
+    bl get_userdata
+    cmpwi 3,0
+    beq empty_name
+    addi 4,3,3
+    addr 3,net_ctrl_work+$self_name
+    li 5,$name_limit
+    bl strncpy
+empty_name:
+    addr 10,net_ctrl_work
+    li 4,0
+    stb 4,$name_end(10)
+    addr 4,0x4c4f4341
+    stw 4,$self_id(10)
+    lis 4,0x4c31
+    stw 4,$id_tail(10)
+    li 4,1
+    stw 4,$peer_count(10)
+if_west
+    stb 4,$peer_active(10)
+endif
+    addi 3,10,$peer_list
+if_jp
+    # Active flags are beyond signed reach from the controller base.
+    stb 4,$active_delta(3)
+endif
+    addi 4,10,$self_id
+    li 5,$peer_bytes
+    bl memcpy
+    # memcpy returns net_ctrl_work + 0x7488. Advance to downloads and
+    # tail-call memset to mark the ten downloaded file slots invalid.
+    addi 3,3,$to_downloads
+    li 4,255
+    li 5,$download_bytes
+    lwz 0,36(1)
+    mtlr 0
+    addi 1,1,32
+    b memset
+
+# NetSchedule::getPhase returns 0 before applying its 3000 fallback
+# when no network instance exists. Seed the period on every town entry.
+# NetCtrlWk.config + NetServerConfig.schedule + NetSchedule.period
+# = 0x82D8 + 0x304 + 4. Tail call returns the local phase in f1.
+seed_schedule_period:
+    lis 3,net_ctrl_work+$period@ha
+    li 4,$seconds
+    stw 4,net_ctrl_work+$period@l(3)
+    b getSchedulePhase
+
+# Bench spot n uses reservation n+1. A successful request must set both
+# r3 and the signed callback byte. Act 41 reads the byte on a later frame.
+# There is only one hunter, so acquire and release are idempotent.
+# Invites 13-15 need another player and must still fail offline.
+local_seat:
+    addi 3,3,-1
+    cmplwi 3,12
+    bge reject_request
+    lis 5,lobby_w@ha
+    lbz 6,lobby_w+$map@l(5)
+    cmpwi 6,0x15
+    bne reject_request
+# Player Search and successful seat requests have the same contract.
+# r4 points to a signed byte. A nonzero return starts the menu's wait,
+# then a positive byte unlocks the menu and asks for a result count.
+# queueNetCommand already rejects a null result on invalid seat requests.
+search_reply:
+    cmpwi 4,0
+    beq return_zero
+    li 3,1
+    stb 3,0(4)
+    blr
+
+# Ask the game to use its local paths only in the five routines below.
+# A bl returns to LR = call site + 4. Each unsigned range contains
+# [entry + 4, end). Every addi slides the origin to the next routine.
+# Local box claim, fn_8027AF88. Preserve the v5 inventory behavior.
+quest_mode:
+    mflr 4
+    addr 5,$origin0
+    subf 6,5,4
+    cmplwi 6,$width0
+    blt return_zero
+# quest_element_finish: call quest_element_done_mark locally instead
+# of waiting on the echo of command 0D/16. No objective bits are forced.
+    addr 5,$origin1
+    subf 6,5,4
+    cmplwi 6,$width1
+    blt return_zero
+# quest_main_step (803B01C4): let the real goal and failure branches
+# call quest_start_enter or quest_result_enter without command 0D/19.
+    addi 6,6,$origin2
+    cmplwi 6,$width2
+    blt return_zero
+# quest_special_element_step (803B5700): keep special failures local.
+    addi 6,6,$origin3
+    cmplwi 6,$width3
+    blt return_zero
+# quest_supply_drop_step (803B6B14): retain scheduled deliveries.
+    addi 6,6,$origin4
+    cmplwi 6,$width4
+    blt return_zero
+# For all other callers, preserve the normal test on the live controller.
+# Slot zero uses the same state test without filtering the caller.
+read_quest_state:
+    lis 4,net_ctrl_slot@ha
+    lwz 4,net_ctrl_slot@l(4)
+    cmpwi 4,0
+    beq return_zero
+    lbz 4,$session_state(4)
+    cmpwi 4,7
+    bne return_zero
+    b local_true
+
+# Preserve the game's own return flag. The menu did not finish a quest.
+city_start:
+    li 4,1
+    stb 4,$task_state(3)
+    li 4,0
+    sth 4,$task_step(3)
+    lis 10,net_ctrl_work@ha
+    lbz 4,net_ctrl_work+$controller_mode@l(10)
+    cmpwi 4,3
+    bne prepare_city
+    blr
+
+# Board reset and cancel leave fee and quest bookkeeping to the game.
+reset_solo:
+    addr 10,net_ctrl_work
+    li 4,0
+    stw 4,$slot_flags(10)
+    stw 4,$joined(10)
+    stw 4,$join_result(10)
+    stw 4,$session_aux(10)
+    li 5,0x0101
+    sth 5,$party_size(10)
+    li 5,-1
+    stw 5,$selected(10)
+    stw 5,$member_index(10)
+    stb 5,$local_slot(10)
+    # Big-endian pair, mode 3 and idle state 0.
+    li 5,0x0300
+    sth 5,$controller_mode(10)
+    li 5,0x19
+    stb 5,$substate(10)
+    addr 11,net_ctrl_work+0x8000
+    stb 4,$upper_count(11)
+    stb 4,$upper_closing(11)
+    sth 4,$upper_join(11)
+    li 5,0x0202
+    sth 5,$upper_phase(11)
+    stb 5,$upper_phase_last(11)
+    stb 5,$upper_request(11)
+    addi 11,11,$to_profile
+    stw 4,$member_count(11)
+    stw 4,$member_present(11)
+    stb 4,$member_flag(11)
+    sth 4,$board_id(11)
+local_true:
+    li 3,1
+    blr
+
+# PAL moved the command queue out of conditional branch range.
+# These become two non-linking branches on PAL and aliases on US/JP.
+relay reject_request queueNetCommand
+relay return_zero no_transport
+
+hook game_mode_sub_state_set1
+    b city_start
+hook restartSession
+    b reset_solo
+
+# Take the normal texture, sound and file-queue steps on a new entry.
+# Only a real return can skip loading the lobby music. Never ask the
+# network controller to restart a nonexistent transport or poll a reply.
+hook lobby_flow_boot_step
+    stwu 1,-32(1)
+    mflr 0
+    stw 0,36(1)
+    stw 3,8(1)
+    bl prim_init_all
+    lwz 10,8(1)
+    lbz 4,$task_step(10)
+    cmpwi 4,0
+    bne files_wait
+    # Step 0 already has zero in r4. Terminate before writing the text.
+    lis 10,caption@ha
+    stw 4,caption+12@l(10)
+    addr 4,0x4c6f6320
+    stw 4,caption@l(10)
+    addr 4,0x4c616320
+    stw 4,caption+4@l(10)
+    addr 4,0x76392d46
+    stw 4,caption+8@l(10)
+    bl gpframe_tex_load
+    bl menu_tex_load
+    bl itemicon_tex_load
+    lis 10,system_w@ha
+    lbz 4,system_w+$return_flag@l(10)
+    cmpwi 4,0
+    bne return_start
+    bl lobby_bgm_load
+    # Initial entry gets the full lobby reset. In area 2 the game
+    # otherwise clears just the fields it expects to change on return.
+    addr 3,lobby_state_block
+    li 4,0
+    li 5,$lobby_size
+    bl memset
+    b start_loading
+return_start:
+    lis 10,caption+11@ha
+    li 4,82
+    stb 4,caption+11@l(10)
+start_loading:
+    lwz 10,8(1)
+    li 3,1
+    stb 3,$task_step(10)
+    li 4,1
+    bl loading_disp_set
+    addr 3,caption
+    bl loading_caption_set
+    b boot_done
+files_wait:
+    cmpwi 4,2
+    beq stream_stop
+    cmpwi 4,3
+    beq join_local
+    li 3,0
+    li 4,0
+    bl file_loading_ck
+    cmpwi 3,1
+    beq boot_done
+    lis 10,system_w@ha
+    lbz 4,system_w+$return_flag@l(10)
+    cmpwi 4,0
+    bne join_local
+    li 3,1
+    li 4,90
+    bl PlayStream
+    lwz 10,8(1)
+    li 4,2
+    stb 4,$task_step(10)
+    b boot_done
+stream_stop:
+    li 3,1
+    li 4,1
+    bl PlayStream
+    lwz 10,8(1)
+    li 4,3
+    stb 4,$task_step(10)
+    b boot_done
+join_local:
+    li 3,65
+    bl set_stage
+    li 3,0
+    bl my_player_no_set
+    bl clear_other_cards
+    bl reset_solo
+    # Mirror syncScheduleClock using the local frame counter as the
+    # stamp. Keep f1 intact between getSchedulePhase and syncItemListClock.
+    # The game initializes a step of 30 * 3000 and clears any stale depth.
+    bl seed_schedule_period
+    lis 3,frame_counter@ha
+    lwz 3,frame_counter@l(3)
+    li 4,$seconds
+    bl syncItemListClock
+    li 3,0x15
+    bl stage_map_set
+    bl updateLobbyEventFlags
+    lis 10,lobby_w@ha
+    li 4,0
+    sth 4,lobby_w+6@l(10)
+    sth 4,lobby_w+$lobby_reset@l(10)
+    sth 4,lobby_w+$lobby_transition@l(10)
+    lis 10,system_w@ha
+    stb 4,system_w+$return_flag@l(10)
+    stb 4,system_w+$wait_flag@l(10)
+    # Select area 2 and its texture load only after the join.
+    li 5,1
+    stb 5,system_w+$area_load@l(10)
+    lwz 10,8(1)
+    stb 5,$task_load(10)
+    sth 4,$task_step(10)
+    li 5,2
+    stb 5,$task_state(10)
+boot_done:
+    lwz 0,36(1)
+    mtlr 0
+    addi 1,1,32
+    blr
+
+# This test runs before the game decides whether to keep the caption up.
+# The offline card no longer depends on the return PC of isNetCityMode.
+hook isServerSelectSubState
+    b solo_poll
+hook isNetCityMode
+    b no_transport
+hook isLayerReady
+    b no_transport
+# The original accessor reads self+12 unconditionally for index 0.
+# Network startup was skipped. Keep the original result for a live self.
+hook getNetworkLayerPat
+    cmpwi 3,0
+    beq layer_null
+    cmpwi 4,0
+    bne layer_null
+    lwz 3,12(3)
+    blr
+layer_null:
+    li 3,0
+    blr
+
+# lobby_state_reset calls these two routines even with no PAT objects.
+if_west
+hook syncNetTransferFlag
+    blr
+hook applyTransferLevel
+    blr
+endif
+
+# Reserve the profile caption in the unreachable tail.
+hook lobby_net_update
+    blr
+set_stage:
+    addr 4,caption
+    stb 3,11(4)
+    mr 3,4
+    b loading_caption_set
+solo_poll:
+    lis 10,net_ctrl_work@ha
+    lbz 4,net_ctrl_work+$substate@l(10)
+    cmpwi 4,0x19
+    bne normal_poll
+    lhz 4,net_ctrl_work+$controller_mode@l(10)
+    cmpwi 4,0x0300
+    bne tick_done
+    lwz 4,net_ctrl_work+4@l(10)
+    cmpwi 4,0
+    bne tick_done
+    lis 10,lobby_w@ha
+    lbz 4,lobby_w+$map@l(10)
+    cmpwi 4,0x15
+    bne tick_done
+    lbz 4,lobby_w+$area@l(10)
+    cmpwi 4,2
+    bne tick_done
+    addr 10,caption
+    lbz 4,11(10)
+    cmpwi 4,65
+    beq check_pending
+    cmpwi 4,80
+    beq check_pending
+    cmpwi 4,67
+    beq check_pending
+    cmpwi 4,77
+    beq check_pending
+    cmpwi 4,68
+    bne tick_done
+    # After the first successful fade stop touching the lobby.
+    lis 9,sys_loading@ha
+    lbz 4,sys_loading@l(9)
+    cmpwi 4,1
+    beq check_pending
+    li 4,88
+    stb 4,11(10)
+    # The skipped runNetworkFrame normally calls setSoftresetFlag(true).
+    # At D -> X the City setup is finished and the load screen is gone.
+    # Clear exactly system_w + 0x20 once, as that setter would. Later
+    # area changes and saves retain ownership of the soft reset block.
+    lis 5,system_w+$soft_reset@ha
+    li 4,0
+    stb 4,system_w+$soft_reset@l(5)
+    b tick_done
+check_pending:
+    stwu 1,-32(1)
+    mflr 0
+    stw 0,36(1)
+    li 3,2
+    bl get_move_work_adrs
+    cmpwi 3,0
+    beq player_wait
+    stw 3,8(1)
+    lbz 4,0(3)
+    cmpwi 4,0
+    beq player_wait
+    lwz 4,$model(3)
+    cmpwi 4,0
+    beq player_wait
+    lis 10,caption+11@ha
+    lbz 4,caption+11@l(10)
+    cmpwi 4,77
+    beq check_card
+    cmpwi 4,68
+    bne make_card
+check_card:
+    lis 10,lobby_hunter_cards@ha
+    lbz 4,lobby_hunter_cards@l(10)
+    cmpwi 4,1
+    bne make_card
+    lwz 4,lobby_hunter_cards+$player_ptr@l(10)
+    cmplw 4,3
+    beq model_wait
+make_card:
+    li 3,67
+    bl set_stage
+    addr 3,lobby_hunter_cards
+    li 4,0
+    li 5,$card_size
+    bl memset
+    # memset returns its destination in r3.
+    lwz 4,8(1)
+    stw 4,$player_ptr(3)
+    li 5,1
+    stb 5,0(3)
+    addi 3,3,3
+    addr 4,net_ctrl_work+$self_id
+    li 5,$peer_bytes
+    bl memcpy
+    lwz 3,8(1)
+    addi 3,3,$player_id
+    addr 4,net_ctrl_work+$self_id
+    li 5,$id_bytes
+    bl memcpy
+    addr 3,lobby_hunter_cards+$card_profile
+    bl buildNetUserProfile
+    cmpwi 3,1
+    bne tick_exit
+    addr 3,net_ctrl_work+$profile_copy
+    addr 4,lobby_hunter_cards+$card_profile
+    li 5,$profile_bytes
+    bl memcpy
+    addr 3,lobby_state_block+4
+    bl copyPeerList
+    addr 3,lobby_state_block+$lobby_id
+    addr 4,net_ctrl_work+$self_id
+    li 5,$id_bytes
+    bl memcpy
+    addi 3,3,$to_lobby_name
+    addr 4,net_ctrl_work+$self_name
+    li 5,$name_bytes
+    bl memcpy
+    addi 10,3,$to_lobby
+    li 4,8
+    stb 4,0(10)
+    li 4,1
+    lis 10,lobby_w@ha
+    stb 4,lobby_w+$profile_sent@l(10)
+model_wait:
+    li 3,77
+    bl set_stage
+    lwz 3,8(1)
+    bl pl_net_slot_ready_ck
+    cmpwi 3,1
+    bne tick_exit
+    lis 10,lobby_state_block@ha
+    li 4,9
+    stb 4,lobby_state_block@l(10)
+    li 4,1
+    stb 4,lobby_state_block+3@l(10)
+    lis 10,lobby_w@ha
+    li 4,0
+    stb 4,lobby_w+$lobby_wait@l(10)
+    lis 10,system_w@ha
+    stb 4,system_w+$wait_flag@l(10)
+    li 3,68
+    bl set_stage
+    b tick_exit
+player_wait:
+    li 3,80
+    bl set_stage
+tick_exit:
+    lwz 0,36(1)
+    mtlr 0
+    addi 1,1,32
+tick_done:
+    b no_transport
+normal_poll:
+    addi 4,4,-0x1f
+    cmplwi 4,3
+    bge tick_done
+    b local_true
+
+# In the absence of a network instance getSchedulePhase would return 0.
+# The lobby derives the day/night selection from that *phase*, separately
+# from the smooth clock progress. Supply both with the same time scale.
+# One 3000-second cycle at the original 30 updates per second.
+solo_phase:
+    li 6,0
+    lis 4,system_w+$system_mode@ha
+    lbz 4,system_w+$system_mode@l(4)
+    cmpwi 4,1
+    bne phase_float
+    lis 4,net_ctrl_slot@ha
+    lwz 4,net_ctrl_slot@l(4)
+    cmpwi 4,0
+    beq phase_float
+    lis 4,frame_counter@ha
+    lwz 4,frame_counter@l(4)
+    addr 5,$ticks
+    divwu 6,4,5
+    mullw 6,6,5
+    subf 6,6,4
+phase_float:
+    # For 0 <= r6 < 90000 the low 23 bits are the integer mantissa
+    # of 2^23 + r6. Subtract the bias, then divide by float(90000).
+    stwu 1,-16(1)
+    lis 7,0x4b00
+    stw 7,8(1)
+    lfs 0,8(1)
+    addis 6,6,0x4b00
+    stw 6,8(1)
+    lfs 1,8(1)
+    fsubs 1,1,0
+    addr 7,$ticks_float
+    stw 7,8(1)
+    lfs 0,8(1)
+    fdivs 1,1,0
+    addi 1,1,16
+    blr
+
+hook getSchedulePhase
+    b solo_phase
+
+# No queued send, delayed reply or network thread. The peer id is local.
+hook getSelfName
+    addr 3,net_ctrl_work+$self_id
+    lbz 4,$to_mode(3)
+    cmpwi 4,3
+    bne no_transport
+    blr
+hook pollBigDataFetch
+    b local_true
+hook pollNoticeFetch
+    b pollBigDataFetch
+hook queueNetCommand
+    cmpwi 4,0
+    beq no_result
+    li 5,-1
+    stb 5,0(4)
+no_result:
+no_transport:
+    li 3,0
+    blr
+hook sendUserProfilePart
+    lis 4,lobby_w+$profile_sent@ha
+    li 3,1
+    stb 3,lobby_w+$profile_sent@l(4)
+    blr
+hook sendUserPosition
+    b pollBigDataFetch
+if_west
+hook isSessionManagerReady
+endif
+if_jp
+# The JP callers need slot zero. They inline the manager readiness test.
+hook lowestServerIndex
+endif
+    b no_transport
+# The HUD draws each card even with no transport. Without these replies
+# hasFriendDetail compares a UniqueId at NULL + 0x3568 + 4, then reads
+# its data pointer at 0x3570. Leave the ID comparison itself untouched.
+hook hasFriendDetail
+    b no_transport
+hook findFriendIndex
+    b no_friend
+hook isSessionMemberId
+    b no_transport
+# RMHE08 Player Search. The name submitter crashed at 8042F428 when
+# dispatching to the absent network layer. Both typed queries take the
+# output in r4. Gate Search passes the output as its only argument.
+hook submitTextSelect
+    b search_reply
+hook submitIdSelect
+    b search_reply
+hook startLayerRefresh
+    mr 4,3
+    b search_reply
+
+# Both copy modes require a network-owned list. Supply only the signed
+# 32-bit count. The caller handles zero through its own states 9 and 29.
+hook copyFriendList
+    cmpwi 3,0
+    beq list_done
+    li 4,0
+    stw 4,0(3)
+list_done:
+    blr
+
+hook checkOwnInvite
+    b local_seat
+hook checkOtherInvite
+    b local_seat
+hook broadcastSessionCommand
+    blr
+hook flushSession
+    blr
+
+# Local status writes complete immediately, without a mediator. Callbacks
+# for an absent remote peer explicitly report failure. Null result pointers
+# are legal on background refreshes.
+hook requestFriendSync
+    cmpwi 3,0
+    beq sync_done
+    li 4,1
+    stb 4,0(3)
+sync_done:
+    blr
+hook startRosterFetch
+    b requestFriendSync
+hook requestCommunityNews
+    b requestFriendSync
+hook requestCommunityBlockList
+    b requestFriendSync
+hook sendProfileHead
+    b requestFriendSync
+hook sendProfileRange7C
+    b requestFriendSync
+hook sendProfileRank
+    b requestFriendSync
+hook sendProfileRecord
+    b requestFriendSync
+hook resendProfileRecord
+    b requestFriendSync
+hook requestPeerProfileById
+    b queueNetCommand
+# Compose Message reaches 80415698 during keyboard confirmation. The
+# solo boot has no network mediator or word tables. Report no matches
+# for any table, with no reads or writes to the caller's draft in r4.
+# Branch after the result store in queueNetCommand. Keep the caller's LR.
+hook filterReflectText
+    b no_transport
+# Sending is a separate action. Complete it as unavailable in *r6.
+hook sendPeerMessage
+    mr 4,6
+    b queueNetCommand
+hook requestEnterCity
+    mr 4,3
+    b queueNetCommand
+hook getCityCount
+    b no_transport
+hook getCityPageCount
+    b getCityCount
+hook getRoomPageCount
+    b getCityCount
+hook copyCityViews
+    b getCityCount
+hook setRequestStateOne
+    lis 4,net_ctrl_work+$request@ha
+    li 3,2
+    stb 3,net_ctrl_work+$request@l(4)
+    blr
+
+# These misleadingly named wrappers WRITE the NAND "network" file on
+# exit. There was no login or account read. Skip that write as a pair.
+# Leave the separate hunter and game-system save functions untouched.
+hook startAccountLoad
+    blr
+hook pollAccountLoad
+    addr 4,system_w
+    li 3,0
+    stb 3,$account(4)
+    li 3,1
+    blr
+
+# Posting a quest creates just profile 0 with member slot 0. Retain the
+# original success callback and return the actual quest ID to its readers.
+hook requestSessionJoin
+    cmpwi 3,0
+    beq join_fail
+    lhz 5,0(3)
+    cmpwi 5,0
+    beq join_fail
+    stwu 1,-32(1)
+    mflr 0
+    stw 0,36(1)
+    stw 3,16(1)
+    li 4,0
+    stw 4,8(1)
+    stw 4,12(1)
+    li 3,1
+    addi 4,1,8
+    bl onSessionJoined
+    lwz 4,16(1)
+    lhz 5,0(4)
+    addr 10,net_profile_table
+    sth 5,$board_id(10)
+    stw 5,$profile_quest(10)
+    li 6,1
+    stw 6,$profile_active(10)
+    stw 6,$profile_total(10)
+    stw 6,$member_count(10)
+    stw 6,$profile_limit(10)
+    stb 6,$board_members(10)
+    stb 6,$board_flag(10)
+    addr 11,net_ctrl_work
+    stb 6,$session_state(11)
+    stw 6,$join_result(11)
+    li 6,0
+    stb 6,$member_index(11)
+    addi 3,10,$board_text
+    addi 4,4,8
+    li 5,$board_bytes
+    bl strncpy
+if_jp
+    li 4,0
+    stb 4,$board_bytes(3)
+endif
+    # strncpy and memcpy return the start of the destination buffer.
+    addi 3,3,$to_owner
+    addr 4,net_ctrl_work+$self_id
+    li 5,$id_bytes
+    bl memcpy
+    addi 3,3,$to_owner_name
+    addr 4,net_ctrl_work+$self_name
+    li 5,$name_bytes
+    bl memcpy
+    lwz 0,36(1)
+    mtlr 0
+    addi 1,1,32
+    b local_true
+join_fail:
+    li 3,-1
+    lis 4,net_ctrl_work@ha
+    stw 3,net_ctrl_work+$join_result@l(4)
+    b no_transport
+hook getSessionJoinResult
+    addr 4,net_ctrl_work
+    lwz 3,$join_result(4)
+    blr
+hook refreshAllProfiles
+    addr 3,net_profile_table
+    blr
+hook getSelectedQuestId
+    addr 4,net_profile_table
+    lhz 3,$board_id(4)
+    blr
+hook isProfileUnselected
+    lis 4,net_ctrl_work@ha
+    lwz 3,net_ctrl_work+$selected@l(4)
+    neg 3,3
+    blr
+hook hasJoinedServer
+    b hasSelectedProfile
+extern hasSelectedProfile
+if_west
+hook postQuestBoardRecord
+    blr
+endif
+hook setSessionDisplayName
+    blr
+# Joining another hunter's board entry cannot succeed offline.
+hook requestProfileEnter
+    b no_transport
+hook getProfileEnterResult
+no_friend:
+    li 3,-1
+    blr
+
+# Solo leader, one active player, no other hunters to wait for.
+hook getProfileMemberCounts
+if_jp
+    # The JP caller supplies all three bytes. Reject incomplete requests.
+    cmpwi 3,0
+    beq getProfileFlag
+    cmpwi 4,0
+    beq getProfileFlag
+    cmpwi 5,0
+    beq getProfileFlag
+endif
+    addr 10,net_profile_table
+    lbz 6,$member_flag(10)
+    stb 6,0(3)
+    lwz 6,$member_count(10)
+    stb 6,0(4)
+    stb 6,0(5)
+    # net_ctrl_work + 0xC151 is 0x387 before the table on US/PAL.
+    # JP uses +0xBFFD, which is 0x3ADB before the table.
+    stb 6,$to_count(10)
+    mr 3,6
+    blr
+hook isPartyCountRead
+    addr 4,net_ctrl_work+$party_count
+    lbz 3,0(4)
+    blr
+hook getOwnMemberFlag
+    addr 4,net_profile_table
+    lbz 3,$member_flag(4)
+    blr
+hook getProfileFlag
+    b no_transport
+hook requestReadyOn
+    addr 10,net_profile_table
+    lwz 3,$member_count(10)
+    cmpwi 3,1
+    bne ready_done
+    stb 3,$member_flag(10)
+    addr 10,net_ctrl_work
+    li 4,2
+    stb 4,$slot_flags(10)
+    li 4,7
+    stb 4,$session_state(10)
+    li 4,0x21
+    stb 4,$substate(10)
+ready_done:
+    blr
+hook requestReadyOff
+    addr 10,net_profile_table
+    li 4,0
+    stb 4,$member_flag(10)
+    lwz 3,$member_count(10)
+    addr 10,net_ctrl_work
+    stb 3,$slot_flags(10)
+    stb 3,$session_state(10)
+    li 4,0x1d
+    stb 4,$substate(10)
+    blr
+hook runPendingAction6
+    b reset_solo
+hook runPendingAction7
+    b reset_solo
+
+# During the hunt preserve state 7 and slot zero so the native quest
+# code selects the online quest rules and the correct return destination.
+hook isServerSelectState
+    b quest_mode
+hook hasServerIndex
+    cmpwi 3,0
+    bne return_zero
+    b read_quest_state
+hook net_session_close_start
+    stwu 1,-16(1)
+    mflr 0
+    stw 0,20(1)
+    bl lb_entry_flags_clear
+    addr 4,net_ctrl_work+$closing
+    li 3,1
+    stb 3,0(4)
+    lwz 0,20(1)
+    mtlr 0
+    addi 1,1,16
+    blr
+# The senders and their local receive helpers both take (slot, phase).
+# Share the slot, phase and state validation between the two senders.
+hook lb_sub0a_send
+if_west
+    li 5,0
+endif
+if_jp
+    addi 5,4,$seen_sda
+endif
+    b phase_common
+hook lb_sub0b_send
+if_west
+    li 5,1
+endif
+if_jp
+    addi 5,4,$handled_sda
+endif
+phase_common:
+    cmpwi 3,0
+    bne skip_phase
+    cmplwi 4,8
+    bge skip_phase
+    lis 6,net_ctrl_work@ha
+    lbz 6,net_ctrl_work+$session_state@l(6)
+    cmpwi 6,7
+    bne skip_phase
+if_west
+    cmpwi 5,0
+    beq lb_seen_bit_set
+    b lb_handled_set
+endif
+if_jp
+    # JP inlines both receives. Cleared arrays have only slot zero.
+    li 6,1
+    stbx 6,13,5
+endif
+skip_phase:
+    blr
+hook requestLeave
+    b reset_solo
+hook requestLeaveOrAbort
+    b reset_solo
+hook net_session_close_state_get
+    b pollBigDataFetch

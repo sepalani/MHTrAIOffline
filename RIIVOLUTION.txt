@@ -1,0 +1,46 @@
+Monster Hunter Tri - Loc Lac Solo v9 for Riivolution
+
+Experimental. Untested on Wii hardware. Back up your Wii save first.
+Use a retail disc, disc 0, revision 0. Disable other patches, including
+private server patches, Gecko codes and other save redirection.
+
+1. Copy the riivolution folder from this ZIP to the root of your SD card.
+   Merge it with any existing folder. Example for the Japanese disc:
+   SD:/riivolution/RMHJ08-LocLac-Solo-v9.xml
+   All three XMLs can coexist. Only the matching region should appear.
+   The Riivolution app is required separately. No GCT or handler is needed.
+
+2. Insert the disc and open Riivolution. Under Monster Hunter Tri, set
+   Loc Lac Solo v9 to "SD copy" for the first test. Select Launch.
+
+   SD copy   Asks Riivolution to clone the Wii save to the card if the
+             destination is empty. Later launches reuse that copy.
+             Example folder: SD:/LocLacSolo/v9/RMHJ08/
+             Keep the card inserted. Progress stays in the SD copy.
+   Wii save  Uses your normal Wii save, including autosaves.
+   Disabled  Turns off both the patch and its save redirection.
+
+3. Load your hunter and select City. Expect the Loc Lac Tavern without
+   a server login. Try posting an ordinary eligible quest and departing
+   alone. If the hunter is missing or a network prompt appears, quit
+   without creating a save and check the disc, settings and SD card.
+
+To return to normal play, fully restart the game with the option disabled.
+Riivolution can remember the previous choice. Keep any SD save you need.
+
+Compatibility
+
+The XMLs write the v9 code at launch. They filter by disc identity but
+cannot reproduce Gecko's three executable checks across the entire patch.
+Use only a matching unmodified disc. The Japanese and PAL executables
+passed the project's static checks. The US XML matches the US Gecko list
+but was not verified against a matching US executable. If your main.dol
+hash differs from the reference below, do not use that patch.
+
+Disc ID     Region          Reference main.dol SHA-1
+RMHJ08      Japan           c74d20c0d7ba8497c3717224517531ad540b002d
+RMHP08      PAL             7a1284fbf2a266400363af7510a44d0af3cb2a3e
+RMHE08      North America   bf4850739478caaedfe675949eb7c28595a7fde9
+
+Riivolution format and save redirection
+https://riivolution.github.io/wiki/Patch_Format/
